@@ -1,0 +1,5 @@
+Workload,Accesses,Hits,Misses,Hit_Rate_Pct,Miss_Rate_Pct,Avg_Miss_Penalty_Cycles,AMAT_Cycles,Total_Cycles
+Sequential_RW,256,224,32,87.50,12.50,7.00,1.88,736
+Stride16_TwoPass,512,256,256,50.00,50.00,7.00,4.50,2816
+Conflict_Stride4K,256,0,256,0.00,100.00,9.98,10.98,3066
+Random_8KB,256,43,213,16.80,83.20,7.48,7.22,2105
