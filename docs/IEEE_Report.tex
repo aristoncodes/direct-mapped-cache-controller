@@ -1,0 +1,294 @@
+\documentclass[conference]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{listings}
+\usepackage{array}
+\usepackage{url}
+
+\lstset{
+    language=Verilog,
+    basicstyle=\ttfamily\scriptsize,
+    keywordstyle=\bfseries,
+    commentstyle=\itshape,
+    columns=flexible,
+    breaklines=true,
+    frame=single,
+    captionpos=b
+}
+
+\begin{document}
+
+\title{Design, Verification, and Performance Characterization of a 4\,KB Direct-Mapped Write-Back Cache Controller in Verilog-2001}
+
+\author{
+    \IEEEauthorblockN{Manya Verma, Satyam Singh, Jigyasu Kalyan, and Aditya Yadav}
+    \IEEEauthorblockA{Computer Architecture and Digital Design Project\\
+    Direct-Mapped Cache Controller Team}
+}
+
+\maketitle
+
+\begin{abstract}
+The widening speed disparity between modern processor pipelines and off-chip dynamic memory creates a severe processor--memory bottleneck that limits instruction throughput. On-chip Level-1 (L1) caches bridge this gap by exploiting spatial and temporal locality to reduce Average Memory Access Time (AMAT). This paper presents the design, Verilog-2001 implementation, functional verification, and quantitative performance evaluation of a synthesizable 4\,KB direct-mapped cache controller employing a Write-Back with Write-Allocate policy. Organized as 256 cache lines of 16-byte (128-bit) blocks, the subsystem decomposes 32-bit byte addresses into a 20-bit tag, an 8-bit index, a 2-bit word offset, and a 2-bit byte offset. Control logic is realized as a four-state Finite State Machine (\texttt{IDLE}, \texttt{COMPARE\_TAG}, \texttt{WRITE\_BACK}, and \texttt{ALLOCATE}) coordinating a single-cycle combinational tag-comparison array and a multi-cycle 128-bit block main memory model (\texttt{LATENCY = 5}). Cycle-accurate simulation across four benchmark traces demonstrates a 1-cycle hit latency, 8-cycle clean-miss latency, and 14-cycle dirty-eviction latency. Sequential read/write streaming achieves an 87.50\% hit rate and 1.88-cycle AMAT, whereas a 4\,KB-strided conflict workload incurs 100.00\% conflict misses and 10.98-cycle AMAT, illustrating direct-mapped thrashing trade-offs.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Direct-mapped cache, Write-Back, Write-Allocate, Finite State Machine, Verilog-2001, Average Memory Access Time (AMAT).
+\end{IEEEkeywords}
+
+\section{Introduction}
+Modern processor cores execute arithmetic and control operations within sub-nanosecond clock periods, whereas off-chip main memory accesses incur tens to hundreds of processor cycles. Without an intermediate storage hierarchy, pipeline stalls during instruction fetch and load/store execution severely degrade effective instructions per cycle (IPC)~\cite{hennessy2017}. First-level (L1) caches mitigate this processor--memory bottleneck by maintaining a small, fast static RAM (SRAM) structure close to the CPU core that captures recently and adjacently referenced memory blocks~\cite{patterson2020}.
+
+Two empirical program properties govern cache effectiveness: \emph{temporal locality}, which dictates that recently accessed addresses are likely to be reused soon, and \emph{spatial locality}, which implies that memory words near a recently accessed address will be referenced in the near future~\cite{smith1982}. Cache performance is quantitatively captured by the Average Memory Access Time (AMAT):
+\begin{equation}
+\label{eq:amat}
+\text{AMAT} = \text{Hit Time} + \text{Miss Rate} \times \text{Miss Penalty},
+\end{equation}
+where $\text{Hit Time}$ denotes the latency of servicing a cache hit, $\text{Miss Rate}$ is the fraction of accesses absent from the cache, and $\text{Miss Penalty}$ represents the additional stall cycles required to fetch (and potentially evict) a block from lower-level memory~\cite{hennessy2017}.
+
+The primary objectives of this project are fourfold:
+\begin{enumerate}
+    \item Specify a locked, modular Verilog-2001 hardware architecture for a 4\,KB direct-mapped cache controller with a Write-Back and Write-Allocate policy.
+    \item Implement separate, clean-interface RTL modules for the cache storage array, multi-cycle block-addressable main memory, 4-state FSM controller, and top-level integration.
+    \item Build a self-checking directed testbench suite exercising cold-start reset, spatial locality hits, write-allocate misses, clean/dirty conflict evictions, boundary indices, and back-to-back transactions.
+    \item Quantify Hit Rate, Miss Rate, Miss Penalty, and AMAT across sequential, strided, conflict-thrashing, and pseudo-random workloads to evaluate architectural trade-offs.
+\end{enumerate}
+
+\section{Literature Review}
+\subsection{Cache Mapping Organizations}
+Memory block placement policies span a continuum from direct-mapped to set-associative and fully associative caches~\cite{smith1982,hill1989}. In a direct-mapped cache, each main memory block maps deterministically to exactly one cache line indexed by $\log_2(\text{NUM\_LINES})$ address bits. Because only a single tag comparator and multiplexer-free data read path are required, direct-mapped structures exhibit minimal hit time, low area overhead, and low dynamic power per access~\cite{hill1988}. However, when multiple active memory blocks share the same index bits, repeated \emph{conflict misses} occur even when most of the cache capacity remains unused.
+
+In contrast, $N$-way set-associative caches allow each block to reside in any of $N$ ways within an indexed set, substantially reducing conflict misses at the cost of $N$ parallel tag comparators, an $N$-to-1 way-selection multiplexer, and replacement-policy state (such as Least Recently Used or pseudo-LRU)~\cite{hill1989}. Fully associative caches eliminate conflict misses entirely by permitting placement in any line, but require associative content-addressable memory (CAM) across all lines, limiting their viability to small structures such as translation lookaside buffers or victim caches~\cite{jouppi1990}. Following Hill and Smith's 3C miss taxonomy~\cite{hill1989}, misses are categorized into \emph{compulsory} (cold-start), \emph{capacity} (working set larger than cache), and \emph{conflict} (index collisions in non-fully-associative caches).
+
+\subsection{Write Policies and Memory Traffic}
+Cache write handling involves separate decisions on write hits and write misses~\cite{hennessy2017,patterson2020}. Under a \emph{Write-Through} policy, every CPU store updates both the cache word and main memory immediately, simplifying coherence and eviction at the expense of high memory-bus bandwidth and stall overhead (unless buffered). Under a \emph{Write-Back} policy, CPU stores modify only the cache line and set a per-line \emph{dirty} bit; modified blocks are written back to main memory only when evicted by a conflicting block. Write-Back significantly reduces main memory write traffic when multiple stores target the same block~\cite{smith1982}.
+
+On a write miss, \emph{Write-Allocate} fetches the missing block into the cache before applying the store, thereby preserving spatial locality for subsequent reads or writes to adjacent words in that block. Conversely, \emph{No-Write-Allocate} bypasses the cache on write misses. Write-Back is customarily paired with Write-Allocate, whereas Write-Through typically pairs with No-Write-Allocate~\cite{hennessy2017}.
+
+\subsection{Verilog/FPGA Cache Controller Implementations}
+Synthesizable Register-Transfer Level (RTL) cache controllers in Verilog-2001 (IEEE Std 1364-2001)~\cite{ieee1364,palnitkar2003} commonly decouple the storage datapath from a synchronous Finite State Machine (FSM) that orchestrates CPU stall signaling and split-phase main memory handshakes. Separating combinational tag comparison from synchronous array updates enables single-cycle hit completion while keeping critical paths bounded. To mitigate direct-mapped conflict misses without sacrificing single-cycle hit speed, architectural enhancements such as Jouppi's victim cache~\cite{jouppi1990} buffer recently evicted lines in a small associative structure. Standardized self-checking testbenches comparing DUT outputs against a behavioral golden memory array provide deterministic functional verification across corner-case state transitions~\cite{palnitkar2003}.
+
+\section{Proposed Solution}
+\subsection{Architectural Parameters and Address Decomposition}
+The proposed subsystem implements a 4\,KB (4096-byte) direct-mapped L1 cache composed of 256 lines, each storing a 16-byte (128-bit, 4-word) data block alongside valid, dirty, and tag metadata. Table~\ref{tab:params} summarizes the locked architectural parameters defined in the specification and parameterized across the Verilog-2001 modules.
+
+\begin{table}[t]
+\centering
+\caption{Locked Cache Controller Design Parameters}
+\label{tab:params}
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Parameter} & \textbf{Value} & \textbf{Description} \\
+\midrule
+\texttt{ADDR\_WIDTH} & 32 bits & Byte-addressed CPU/memory bus \\
+\texttt{DATA\_WIDTH} & 32 bits & CPU word data width \\
+\texttt{CACHE\_SIZE\_BYTES} & 4096 B & Total data capacity (4\,KB) \\
+\texttt{BLOCK\_SIZE\_BYTES} & 16 B & Cache line size (128 bits) \\
+\texttt{WORDS\_PER\_BLOCK} & 4 & 32-bit words per cache line \\
+\texttt{NUM\_LINES} & 256 & Direct-mapped cache lines \\
+\texttt{TAG\_WIDTH} & 20 bits & \texttt{addr[31:12]} \\
+\texttt{INDEX\_WIDTH} & 8 bits & \texttt{addr[11:4]} ($\log_2 256$) \\
+\texttt{OFFSET\_WIDTH} & 4 bits & \texttt{addr[3:0]} ($\log_2 16$) \\
+\texttt{MEM\_WORDS} & 4096 & 16\,KB main memory (1024 blocks) \\
+\texttt{MEM\_LATENCY} & 5 cycles & Fixed main memory latency \\
+Write Policy & WB / WA & Write-Back with Write-Allocate \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Every 32-bit byte address \texttt{addr[31:0]} is partitioned combinationally into four fields as shown in Table~\ref{tab:addr_decomp}. Within each 128-bit cache line and 128-bit main memory transfer, the four 32-bit words are ordered in little-endian word order indexed by \texttt{word\_offset} (\texttt{addr[3:2]}): \texttt{2'b00} maps to \texttt{block[31:0]}, \texttt{2'b01} to \texttt{block[63:32]}, \texttt{2'b10} to \texttt{block[95:64]}, and \texttt{2'b11} to \texttt{block[127:96]}.
+
+\begin{table}[t]
+\centering
+\caption{32-Bit Address Decomposition and Field Roles}
+\label{tab:addr_decomp}
+\begin{tabular}{@{}llll@{}}
+\toprule
+\textbf{Bit Slice} & \textbf{Field} & \textbf{Width} & \textbf{Function} \\
+\midrule
+\texttt{addr[31:12]} & Tag & 20 bits & Line tag comparison \\
+\texttt{addr[11:4]}  & Index & 8 bits & Selects cache line $0\ldots 255$ \\
+\texttt{addr[3:2]}   & Word Offset & 2 bits & Selects 32-bit word $0\ldots 3$ \\
+\texttt{addr[1:0]}   & Byte Offset & 2 bits & Sub-word byte alignment \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{256-Line Cache Storage Array (\texttt{cache\_array.v})}
+The \texttt{cache\_array} module instantiates four 256-entry storage arrays: \texttt{valid\_array}, \texttt{dirty\_array}, \texttt{tag\_array} (20-bit), and \texttt{data\_array} (128-bit). Reads are purely combinational so that tag evaluation completes within the single \texttt{COMPARE\_TAG} cycle:
+\begin{align}
+\texttt{hit} &= \texttt{valid\_array[index]} \land (\texttt{tag\_array[index]} == \texttt{tag\_in}), \\
+\texttt{rdata\_word} &= \texttt{data\_array[index]}[\text{word\_offset}],
+\end{align}
+while \texttt{valid\_out}, \texttt{dirty\_out}, \texttt{tag\_out}, and \texttt{rdata\_block} continuously expose the indexed line metadata and 128-bit block.
+
+All state mutations are synchronous on \texttt{posedge clk} with strict priority:
+\begin{itemize}
+    \item \textbf{Synchronous Reset (\texttt{rst}):} Clears all 256 entries of \texttt{valid\_array} and \texttt{dirty\_array} to \texttt{1'b0}.
+    \item \textbf{Block Refill (\texttt{write\_block\_en}):} Writes the fetched 128-bit \texttt{wdata\_block} into \texttt{data\_array[index]}, updates \texttt{tag\_array[index]} with \texttt{tag\_in}, asserts \texttt{valid\_array[index] <= 1'b1}, and clears \texttt{dirty\_array[index] <= 1'b0} when \texttt{clear\_dirty} is asserted.
+    \item \textbf{Word Write Hit (\texttt{write\_word\_en}):} Updates only the targeted 32-bit slice selected by \texttt{word\_offset} with \texttt{wdata\_word} and sets \texttt{dirty\_array[index] <= 1'b1} when \texttt{set\_dirty} is asserted.
+\end{itemize}
+
+\subsection{4-State FSM Controller (\texttt{cache\_controller.v})}
+The \texttt{cache\_controller} implements a four-state synchronous FSM with combinational output decoding (\texttt{always @*}) and sequential state/request registers (\texttt{always @(posedge clk)}). The four states are encoded as \texttt{STATE\_IDLE} (\texttt{2'b00}), \texttt{STATE\_COMPARE\_TAG} (\texttt{2'b01}), \texttt{STATE\_WRITE\_BACK} (\texttt{2'b10}), and \texttt{STATE\_ALLOCATE} (\texttt{2'b11}).
+
+Upon detecting \texttt{cpu\_req == 1} in \texttt{STATE\_IDLE}, the controller transitions to \texttt{STATE\_COMPARE\_TAG} and latches \texttt{cpu\_we}, \texttt{cpu\_addr}, and \texttt{cpu\_wdata} into internal registers (\texttt{req\_we\_latched}, \texttt{req\_addr\_latched}, \texttt{req\_wdata\_latched}) while clearing \texttt{refill\_flag}. Keeping these latched signals stable guarantees that the cache array address inputs (\texttt{tag\_in}, \texttt{index}, \texttt{word\_offset}) remain invariant across multi-cycle miss handling even if external CPU inputs change. Table~\ref{tab:fsm} details every state transition and associated control action.
+
+\begin{table*}[t]
+\centering
+\caption{4-State FSM Transition and Output Control Table (\texttt{cache\_controller.v})}
+\label{tab:fsm}
+\begin{tabular}{@{}llllll@{}}
+\toprule
+\textbf{Current State} & \textbf{Condition} & \textbf{Next State} & \textbf{Cache Array Control} & \textbf{Main Memory Control} & \textbf{CPU / Counter Action} \\
+\midrule
+\texttt{IDLE (2'b00)} & \texttt{!cpu\_req} & \texttt{IDLE} & All enables \texttt{0} & \texttt{mem\_req = 0} & \texttt{cpu\_ready = 0} \\
+\texttt{IDLE (2'b00)} & \texttt{cpu\_req} & \texttt{COMPARE\_TAG} & All enables \texttt{0} & \texttt{mem\_req = 0} & Latch request, \texttt{refill\_flag <= 0} \\
+\texttt{COMPARE\_TAG (2'b01)} & \texttt{hit \&\& !req\_we} & \texttt{IDLE} & All enables \texttt{0} & \texttt{mem\_req = 0} & \texttt{cpu\_rdata = rdata\_word}, \texttt{cpu\_ready = 1} \\
+\texttt{COMPARE\_TAG (2'b01)} & \texttt{hit \&\& req\_we} & \texttt{IDLE} & \texttt{write\_word\_en = 1}, \texttt{set\_dirty = 1} & \texttt{mem\_req = 0} & \texttt{cpu\_ready = 1} \\
+\texttt{COMPARE\_TAG (2'b01)} & \texttt{!hit \&\& valid \&\& dirty} & \texttt{WRITE\_BACK} & All enables \texttt{0} & \texttt{mem\_req = 0} & \texttt{miss\_count++}, \texttt{refill\_flag <= 1} \\
+\texttt{COMPARE\_TAG (2'b01)} & \texttt{!hit \&\& (!valid || !dirty)} & \texttt{ALLOCATE} & All enables \texttt{0} & \texttt{mem\_req = 0} & \texttt{miss\_count++}, \texttt{refill\_flag <= 1} \\
+\texttt{WRITE\_BACK (2'b10)} & \texttt{!mem\_ready} & \texttt{WRITE\_BACK} & All enables \texttt{0} & \texttt{mem\_req = 1}, \texttt{mem\_we = 1} & \texttt{cpu\_ready = 0} (evict \texttt{rdata\_block}) \\
+\texttt{WRITE\_BACK (2'b10)} & \texttt{mem\_ready} & \texttt{ALLOCATE} & All enables \texttt{0} & \texttt{mem\_req = 1}, \texttt{mem\_we = 1} & \texttt{cpu\_ready = 0} (proceed to refill) \\
+\texttt{ALLOCATE (2'b11)} & \texttt{!mem\_ready} & \texttt{ALLOCATE} & All enables \texttt{0} & \texttt{mem\_req = 1}, \texttt{mem\_we = 0} & \texttt{cpu\_ready = 0} (fetch block) \\
+\texttt{ALLOCATE (2'b11)} & \texttt{mem\_ready} & \texttt{COMPARE\_TAG} & \texttt{write\_block\_en = 1}, \texttt{clear\_dirty = 1} & \texttt{mem\_req = 1}, \texttt{mem\_we = 0} & \texttt{cpu\_ready = 0} (retry in \texttt{COMPARE\_TAG}) \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+During \texttt{WRITE\_BACK}, the evicted block address is reconstructed from the stored victim tag and current index as \texttt{\{tag\_out, index, 4'b0000\}}, and the 128-bit \texttt{rdata\_block} is driven onto \texttt{mem\_wdata}. Once \texttt{mem\_ready} pulses high, the FSM advances to \texttt{ALLOCATE}, driving the requested block address \texttt{\{req\_addr\_latched[31:4], 4'b0000\}} with \texttt{mem\_we = 0}. When \texttt{mem\_ready} returns high in \texttt{ALLOCATE}, \texttt{write\_block\_en} and \texttt{clear\_dirty} assert combinationally so the fetched block latches into \texttt{cache\_array} on the exact rising edge that transitions back to \texttt{COMPARE\_TAG}. On the subsequent cycle in \texttt{COMPARE\_TAG}, \texttt{hit} evaluates high, completing the original read or applying the pending write word (setting the dirty bit) for Write-Allocate.
+
+\subsection{CPU Stall Handshake and 128-Bit Main Memory Interface}
+Top-level module \texttt{cache\_top} binds \texttt{cache\_controller}, \texttt{cache\_array}, and \texttt{main\_memory} and exposes the CPU-side ports \texttt{req}, \texttt{we}, \texttt{addr[31:0]}, \texttt{wdata[31:0]}, \texttt{rdata[31:0]}, and \texttt{ready}. Listing~\ref{lst:addr} shows the combinational address slice and top-level interconnection pattern. The CPU stall protocol holds \texttt{ready} low across all miss states; the host testbench or processor pipeline stalls while \texttt{ready == 0} and samples \texttt{rdata} (or retires a store) on the cycle \texttt{ready == 1} is asserted.
+
+\begin{lstlisting}[caption={Address Decomposition and Cache Hit Evaluation},label={lst:addr}]
+// cache_controller.v: combinational slices from latched request
+assign index       = req_addr_latched[11:4];
+assign word_offset = req_addr_latched[3:2];
+assign tag_in      = req_addr_latched[31:12];
+
+// cache_array.v: single-cycle combinational tag comparison
+assign hit = valid_array[index] && (tag_array[index] == tag_in);
+\end{lstlisting}
+
+The \texttt{main\_memory} module models 4096 32-bit words (16\,KB, or 1024 16-byte blocks), deterministically preloaded to \texttt{mem[i] = 32'hA000\_0000 + i} with optional \texttt{+\$value\$plusargs("MEM\_FILE=\%s", mem\_file)} \texttt{\$readmemh} initialization. Block transfers index \texttt{base\_word\_idx = \{mem\_addr[13:4], 2'b00\}}. While \texttt{mem\_req} remains asserted, an internal \texttt{cycle\_cnt} increments on each \texttt{posedge clk}; when \texttt{cycle\_cnt == LATENCY - 1} (cycle 5 for \texttt{LATENCY = 5}), \texttt{mem\_ready} pulses high for one clock cycle while reading or writing all four 32-bit words of the 128-bit block simultaneously.
+
+\section{Results and Discussion}
+\subsection{Directed Functional Verification Suite}
+Functional correctness is evaluated by the self-checking testbench \texttt{tb/tb\_cache\_directed.v}, which pairs \texttt{cache\_top} with a 4096-word behavioral golden memory array and dumps waveforms to \texttt{sim/cache\_waves.vcd}. While the baseline specification outlined nine primary functional checks, the implemented verification suite expands coverage to eleven directed test cases (\texttt{T1}--\texttt{T11}), verifying all nine core hit, miss, write-allocate, and eviction scenarios alongside index-boundary independence and back-to-back request handshakes. Table~\ref{tab:directed} summarizes all directed tests, their target scenarios, and expected cycle latencies.
+
+\begin{table}[t]
+\centering
+\caption{Directed Verification Suite Summary (\texttt{tb/tb\_cache\_directed.v})}
+\label{tab:directed}
+\begin{tabular}{@{}lllp{2.8cm}@{}}
+\toprule
+\textbf{ID} & \textbf{Test Case} & \textbf{Expected Lat.} & \textbf{Verified Behavior} \\
+\midrule
+T1  & Reset and cold start & -- & \texttt{ready=0}, counters 0, all 256 lines invalid \\
+T2  & Compulsory read miss & 8 cycles & Clean miss refill from \texttt{0x0000\_0000}, \texttt{miss\_count=1} \\
+T3  & Refill retry counter & -- & Checks \texttt{hit\_count} policy after refill \\
+T4  & Spatial locality reads & 1 cycle & All 4 word offsets hit with \texttt{mem\_cycles=0} \\
+T5  & Write hit \& dirty bit & 1 cycle & Updates word, sets \texttt{dirty}, memory untouched \\
+T6  & Dirty conflict eviction & 14 cycles & Visits \texttt{WRITE\_BACK}, flushes \texttt{0xDEAD\_BEEF} \\
+T7  & Clean conflict eviction & 8 cycles & Skips \texttt{WRITE\_BACK} (\texttt{wb\_cycles=0}) \\
+T8  & Clean write-allocate miss & 8 cycles & Allocates 16\,B line, modifies target word only \\
+T9  & Dirty write-allocate miss & 14 cycles & Evicts dirty victim before allocating \& writing \\
+T10 & Index boundary check & 1 / 8 cycles & Index \texttt{8'd0} and \texttt{8'd255} do not alias \\
+T11 & Back-to-back requests & 1 / 8 cycles & Consecutive accesses with \texttt{req} held high \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Code inspection of \texttt{src/cache\_controller.v} reveals an important implementation detail relevant to \texttt{T3}: when \texttt{ALLOCATE} returns to \texttt{COMPARE\_TAG} upon refill completion, the sequential counter block checks \texttt{if (hit)} on the \texttt{COMPARE\_TAG -> IDLE} transition without gating on \texttt{!refill\_flag}, even though \texttt{refill\_flag} is properly maintained in the RTL. Consequently, \texttt{tb/tb\_cache\_perf.v} classifies hits and misses directly from CPU-port latency (\texttt{lat == 1} cycle for a hit) independently of \texttt{hit\_count}, ensuring exact AMAT accounting.
+
+\subsection{Waveform State-Transition Walkthrough}
+Cycle-accurate latencies in \texttt{tb/tb\_cache\_directed.v} and \texttt{tb/tb\_cache\_perf.v} reflect the exact FSM and \texttt{main\_memory} handshake timing starting after the CPU drives \texttt{req = 1} in \texttt{IDLE}:
+\begin{enumerate}
+    \item \textbf{Cache Hit (1 Cycle, \texttt{HIT\_CYCLES = 1}):} On \texttt{posedge clk} \#1, the FSM transitions \texttt{IDLE -> COMPARE\_TAG} and latches the CPU request. Because \texttt{cache\_array} performs combinational tag lookup, \texttt{hit == 1} stabilizes immediately. For a read hit, \texttt{cpu\_rdata} and \texttt{cpu\_ready = 1} assert within cycle 1; for a write hit, \texttt{write\_word\_en = 1}, \texttt{set\_dirty = 1}, and \texttt{cpu\_ready = 1} assert, committing the store on \texttt{posedge clk} \#2 as the FSM returns to \texttt{IDLE}. No main memory activity occurs (\texttt{mem\_req = 0}).
+    \item \textbf{Clean Miss (8 Cycles, \texttt{CLEAN\_CYCLES = MEM\_LATENCY + 3}):} On \texttt{posedge clk} \#1, \texttt{IDLE -> COMPARE\_TAG} detects \texttt{hit == 0} with \texttt{!(valid\_out \&\& dirty\_out)}, transitioning to \texttt{ALLOCATE} on \texttt{posedge clk} \#2 (1 cycle spent in initial \texttt{COMPARE\_TAG}). During \texttt{ALLOCATE}, \texttt{mem\_req = 1} and \texttt{mem\_we = 0} remain asserted across 5 rising clock edges (\texttt{LATENCY = 5}), plus 1 cycle for \texttt{main\_memory} to latch \texttt{mem\_ready = 1} and 1 cycle for \texttt{cache\_array} to latch \texttt{wdata\_block} upon returning to \texttt{COMPARE\_TAG} (total 6 cycles across \texttt{ALLOCATE} and handshake). On cycle 8, \texttt{COMPARE\_TAG} observes \texttt{hit == 1} and asserts \texttt{cpu\_ready = 1}, yielding a miss penalty of $8 - 1 = 7$ cycles.
+    \item \textbf{Dirty Conflict Eviction (14 Cycles, \texttt{DIRTY\_CYCLES = 2 * MEM\_LATENCY + 4}):} When \texttt{COMPARE\_TAG} observes \texttt{hit == 0} with \texttt{valid\_out == 1} and \texttt{dirty\_out == 1}, it transitions to \texttt{WRITE\_BACK} on \texttt{posedge clk} \#2. \texttt{WRITE\_BACK} drives \texttt{mem\_req = 1}, \texttt{mem\_we = 1}, and the victim block onto \texttt{mem\_wdata} for 5 memory latency cycles plus the \texttt{mem\_ready} transition cycle (6 cycles) before entering \texttt{ALLOCATE}. \texttt{ALLOCATE} consumes another 6 cycles to fetch the new 128-bit block and refill \texttt{cache\_array}, returning to \texttt{COMPARE\_TAG} to assert \texttt{cpu\_ready = 1} on cycle 14 (miss penalty $14 - 1 = 13$ cycles).
+\end{enumerate}
+
+\subsection{Performance Benchmark and AMAT Analysis}
+Quantitative performance characterization was conducted using \texttt{tb/tb\_cache\_perf.v} across four memory-access workloads, with results recorded in \texttt{results/amat\_summary.csv}. Table~\ref{tab:amat} reproduces the exact simulated metrics. Note that \texttt{Total\_Cycles} includes one \texttt{IDLE} cycle between consecutive requests in addition to active transaction cycles.
+
+\begin{table*}[t]
+\centering
+\caption{Simulated Cache Performance and AMAT Summary (\texttt{results/amat\_summary.csv})}
+\label{tab:amat}
+\begin{tabular}{@{}lrrrrrrrr@{}}
+\toprule
+\textbf{Workload} & \textbf{Accesses} & \textbf{Hits} & \textbf{Misses} & \textbf{Hit Rate (\%)} & \textbf{Miss Rate (\%)} & \textbf{Avg. Miss Penalty (cyc)} & \textbf{AMAT (cyc)} & \textbf{Total Cycles} \\
+\midrule
+\texttt{Sequential\_RW}     & 256 & 224 &  32 & 87.50 & 12.50 & 7.00 &  1.88 &  736 \\
+\texttt{Stride16\_TwoPass}  & 512 & 256 & 256 & 50.00 & 50.00 & 7.00 &  4.50 & 2816 \\
+\texttt{Conflict\_Stride4K} & 256 &   0 & 256 &  0.00 & 100.00 & 9.98 & 10.98 & 3066 \\
+\texttt{Random\_8KB}        & 256 &  43 & 213 & 16.80 & 83.20 & 7.48 &  7.22 & 2105 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Each workload illuminates a distinct aspect of the direct-mapped Write-Back/Write-Allocate architecture:
+\begin{itemize}
+    \item \textbf{\texttt{Sequential\_RW} (87.50\% Hit Rate, 1.88-Cycle AMAT):} Writing 128 contiguous words followed by reading them back generates 32 compulsory clean write-allocate misses (one per 16-byte line) and 224 hits (3 write hits + 4 read hits per line). Every miss is clean ($\text{Avg. Miss Penalty} = 7.00$ cycles), demonstrating strong spatial and temporal locality with AMAT $= 1 + 0.125 \times 7.00 = 1.88$ cycles.
+    \item \textbf{\texttt{Stride16\_TwoPass} (50.00\% Hit Rate, 4.50-Cycle AMAT):} Performing two read passes at a 16-byte stride across all 256 lines touches one word per block over a 4096-byte footprint. Because the working set equals the exact cache capacity without index collisions, Pass~1 incurs 256 compulsory clean misses (7.00-cycle penalty) and Pass~2 achieves 256 hits (100\% hit rate on the second pass), resulting in an overall 50.00\% hit rate and 4.50-cycle AMAT.
+    \item \textbf{\texttt{Conflict\_Stride4K} (0.00\% Hit Rate, 10.98-Cycle AMAT):} Accessing four addresses spaced by 4096 bytes (\texttt{(i \% 4) * 4096}) maps every request to \texttt{index = 8'h00} with four rotating tags. Despite utilizing only 64 bytes of working data, the direct-mapped topology suffers 100.00\% conflict misses. Alternating reads and writes (\texttt{i[0]}) produce 129 clean misses (7-cycle penalty) and 127 dirty write-back evictions (13-cycle penalty), elevating the average miss penalty to $(129 \times 7 + 127 \times 13)/256 = 9.98$ cycles and AMAT to $10.98$ cycles (3066 total cycles).
+    \item \textbf{\texttt{Random\_8KB} (16.80\% Hit Rate, 7.22-Cycle AMAT):} Pseudo-random accesses (\texttt{seed = 32'h2026}, $\approx 30\%$ writes) over an 8\,KB address space exceed the 4\,KB cache capacity by $2\times$, causing frequent capacity and conflict evictions. Only 43 of 256 requests hit, while mixed clean and dirty evictions raise the average miss penalty to 7.48 cycles and AMAT to 7.22 cycles.
+\end{itemize}
+
+\subsection{Discussion of Direct-Mapped Conflict Misses}
+The stark contrast between \texttt{Sequential\_RW} (1.88-cycle AMAT) and \texttt{Conflict\_Stride4K} (10.98-cycle AMAT) highlights the classic vulnerability of direct-mapped caches to power-of-two stride patterns. Because \texttt{CACHE\_SIZE\_BYTES = 4096} is a power of two, any array stride divisible by 4096 bytes zeros out changes in \texttt{addr[11:4]} and forces all accesses onto a single cache line, inducing pathological thrashing and doubling the miss penalty whenever dirty write-backs occur. While direct-mapped indexing minimizes single-cycle hit latency and hardware complexity~\cite{hill1988}, workloads with strided matrix or multi-stream accesses strongly motivate set-associative or victim-buffered enhancements~\cite{hill1989,jouppi1990}.
+
+\section{Individual Contributions}
+The project was executed as a four-member collaborative engineering effort with clear module ownership reflected in the repository commit history:
+
+\subsection{Satyam Singh}
+Satyam Singh (\texttt{satyam19-prog}) initialized the repository skeleton, authored the locked architectural and interface specification (\texttt{docs/spec.md}), and implemented \texttt{src/cache\_array.v} and \texttt{src/main\_memory.v}. His work established the 256-line parameterized storage array, combinational tag-comparison datapath, synchronous reset/write logic, and configurable 5-cycle 128-bit block main memory model with \texttt{+MEM\_FILE} support, as well as integrating the verification pull request.
+
+\subsection{Manya Verma}
+Manya Verma designed and implemented the 4-state FSM controller in \texttt{src/cache\_controller.v} and the top-level structural wrapper in \texttt{src/cache\_top.v}. She also created the vector architectural block diagram (\texttt{docs/diagrams/block\_diagram.svg}) and FSM state transition diagram (\texttt{docs/diagrams/fsm\_diagram.svg}), capturing the complete CPU handshake, request latching, and Write-Back/Allocate control paths.
+
+\subsection{Aditya Yadav}
+Aditya Yadav (\texttt{aristoncodes}) developed the self-checking directed functional testbench (\texttt{tb/tb\_cache\_directed.v}) covering tests \texttt{T1}--\texttt{T11} with VCD waveform generation (\texttt{sim/cache\_waves.vcd}), as well as the performance benchmark suite (\texttt{tb/tb\_cache\_perf.v}). He executed the AMAT experiments across all four workloads and produced the benchmark dataset in \texttt{results/amat\_summary.csv}.
+
+\subsection{Jigyasu Kalyan}
+Jigyasu Kalyan authored this two-column IEEE conference project report (\texttt{docs/IEEE\_Report.tex}), updated the final repository documentation (\texttt{README.md}) with the simulated AMAT summary and deliverable links, and prepared the Phase~I prototype demonstration video.
+
+\section{Conclusion}
+This paper presented a modular, synthesizable Verilog-2001 4\,KB direct-mapped Write-Back/Write-Allocate cache controller interfaced with a multi-cycle 128-bit block main memory. The four-state FSM (\texttt{IDLE}, \texttt{COMPARE\_TAG}, \texttt{WRITE\_BACK}, \texttt{ALLOCATE}) cleanly decouples single-cycle combinational tag evaluation from multi-cycle memory transfers, achieving 1-cycle hits, 8-cycle clean refills, and 14-cycle dirty evictions. Performance simulations demonstrate an 87.50\% hit rate and 1.88-cycle AMAT under sequential streaming, alongside a 10.98-cycle AMAT under worst-case 4\,KB-strided conflict thrashing.
+
+Future architectural extensions include: (1) upgrading from direct-mapped placement to 2-way or 4-way set associativity with LRU or pseudo-LRU replacement to eliminate strided conflict thrashing; (2) adding a small fully associative victim cache~\cite{jouppi1990} or critical-word-first refill to reduce effective miss penalty; (3) extending the subsystem to a multi-level (L1/L2) hierarchy with byte-enable write strobes (\texttt{wstrb}) for sub-word CPU stores; and (4) gating \texttt{hit\_count} increment logic on \texttt{!refill\_flag} in \texttt{src/cache\_controller.v} so RTL counters align strictly with CPU-port hit classification.
+
+\begin{thebibliography}{8}
+
+\bibitem{hennessy2017}
+J. L. Hennessy and D. A. Patterson, \emph{Computer Architecture: A Quantitative Approach}, 6th ed. Cambridge, MA, USA: Morgan Kaufmann, 2017.
+
+\bibitem{patterson2020}
+D. A. Patterson and J. L. Hennessy, \emph{Computer Organization and Design RISC-V Edition: The Hardware Software Interface}, 2nd ed. Cambridge, MA, USA: Morgan Kaufmann, 2020.
+
+\bibitem{smith1982}
+A. J. Smith, ``Cache memories,'' \emph{ACM Comput. Surv.}, vol. 14, no. 3, pp. 473--530, Sep. 1982.
+
+\bibitem{hill1988}
+M. D. Hill, ``A case for direct-mapped caches,'' \emph{Computer}, vol. 21, no. 12, pp. 25--40, Dec. 1988.
+
+\bibitem{hill1989}
+M. D. Hill and A. J. Smith, ``Evaluating associativity in CPU caches,'' \emph{IEEE Trans. Comput.}, vol. 38, no. 12, pp. 1612--1630, Dec. 1989.
+
+\bibitem{jouppi1990}
+N. P. Jouppi, ``Improving direct-mapped cache performance by the addition of a small fully-associative cache and prefetch buffers,'' in \emph{Proc. 17th Annu. Int. Symp. Comput. Archit. (ISCA)}, Seattle, WA, USA, May 1990, pp. 364--373.
+
+\bibitem{palnitkar2003}
+S. Palnitkar, \emph{Verilog HDL: A Guide to Digital Design and Synthesis}, 2nd ed. Upper Saddle River, NJ, USA: Prentice Hall, 2003.
+
+\bibitem{ieee1364}
+\emph{IEEE Standard for Verilog Hardware Description Language}, IEEE Std 1364-2001, 2001.
+
+\end{thebibliography}
+
+\end{document}
